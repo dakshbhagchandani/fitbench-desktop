@@ -50,6 +50,32 @@ class FitTests(unittest.TestCase):
         frame = fitbench.parse_csv_text("x,y\n" + rows)
         self.assertEqual(len(frame), 50000)
 
+    def test_analysis_statistics_integral_interpolation_and_tangent(self):
+        x = np.arange(6.0)
+        y = 2 * x + 1
+        self.assertIn("Mean:", fitbench.analyze("Statistics", x, y)["text"])
+        self.assertAlmostEqual(float(fitbench.analyze("Integral", x, y)["text"].split(": ")[1]), 30.0)
+        self.assertIn("Interpolated Y", fitbench.analyze("Interpolate", x, y, 2.5)["text"])
+        tangent = fitbench.analyze("Tangent", x, y, 2.5)
+        self.assertAlmostEqual(tangent["plot"][2][1] - tangent["plot"][2][0], 10.0)
+
+    def test_fft_requires_uniform_sampling_and_histogram_returns_plot(self):
+        x = np.arange(8.0)
+        y = np.sin(2 * np.pi * x / 4)
+        result = fitbench.analyze("FFT", x, y)
+        self.assertEqual(result["plot"][0], "fft")
+        with self.assertRaisesRegex(ValueError, "evenly spaced"):
+            fitbench.analyze("FFT", [0, 1, 2.3, 3], [1, 2, 1, 2])
+        self.assertEqual(fitbench.analyze("Histogram", x, y)["plot"][0], "histogram")
+
+    def test_column_operations_respect_input_length_and_require_valid_coordinates(self):
+        x = np.arange(4.0)
+        y = x ** 2
+        name, result = fitbench.column_operation_values("derivative", x, y)
+        self.assertEqual(name, "derivative")
+        self.assertEqual(len(result), len(y))
+        with self.assertRaisesRegex(ValueError, "window"):
+            fitbench.column_operation_values("smooth", x, y, 8)
 
 class GuiTests(unittest.TestCase):
     @classmethod
@@ -73,6 +99,38 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(data["theory"], "Ideal : 2*x + 1")
         self.assertEqual(data["quantities"], "g = 4*pi^2/m")
         self.assertEqual(data["extrapolate"], "12")
+        window.close()
+        self.qt_app.processEvents()
+
+    def test_analysis_tab_has_discoverable_controls(self):
+        window = fitbench.App()
+        names = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+        self.assertIn("Analysis", names)
+        self.assertEqual(window.analysis_action.count(), 6)
+        self.assertTrue(window.analysis_run.isEnabled())
+        self.assertEqual(window.operation_y.currentText(), "T_sq")
+        self.assertEqual(window.operation_x.currentText(), "L")
+        self.assertIn("T_sq vs L", window.analysis_series_label.text())
+        window.analysis_action.setCurrentText("Statistics")
+        window.run_selected_analysis()
+        self.assertIn("Mean:", window.analysis_output.toPlainText())
+
+        window.operation_y.setCurrentText("T_sq")
+        window.operation_x.setCurrentText("L")
+        window.run_selected_column_operation()
+        self.assertIn("T_sq_derivative", window.df.columns)
+        window.close()
+        self.qt_app.processEvents()
+
+    def test_analysis_can_be_run_and_exported_in_report(self):
+        window = fitbench.App()
+        window.analysis_action.setCurrentText("Statistics")
+        window.run_selected_analysis()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "report.pdf")
+            window.report(path)
+            self.assertTrue(os.path.isfile(path))
+            self.assertGreater(os.path.getsize(path), 1000)
         window.close()
         self.qt_app.processEvents()
 

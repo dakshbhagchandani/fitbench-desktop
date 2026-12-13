@@ -4,6 +4,7 @@ import csv
 from pathlib import Path
 import numpy as np, pandas as pd, sympy as sp, matplotlib
 from scipy.optimize import least_squares
+from scipy.integrate import trapezoid
 from scipy.stats import chi2 as chi2_dist
 from sympy.parsing.sympy_parser import parse_expr, standard_transformations, convert_xor
 from PySide6 import QtCore, QtGui, QtWidgets as W
@@ -17,11 +18,12 @@ FUNCS = {n: getattr(sp, n) for n in "sin cos tan asin acos atan sinh cosh tanh e
 MODELS = {"(no fit)": "", "Line": "m*x + c", "Through origin": "m*x", "Quadratic": "a*x^2 + b*x + c",
           "Power": "A*x^n", "Exponential": "A*exp(k*x)", "Gaussian": "A*exp(-(x-mu)^2/(2*s^2)) + c",
           "Sine": "A*sin(w*x + p) + c"}
-HELP = """1. File > Open CSV. Opening more files adds their columns beside the first.
-2. Data menu: calculated columns (errors are propagated), error columns, rename, delete.
-3. Pick X, Y, errors and a model, then press Plot and fit.
-Table: type to edit, arrows to move, Ctrl/Cmd+V pastes a block, click a header to sort.
-Hover a row or a point to find its partner. Drag the divider to resize. Undo: Ctrl/Cmd+Z."""
+HELP = """1. Open a CSV from File, then choose X, Y, errors and a model on Graph.
+2. Use Analysis for statistics, histograms, FFT, integral, interpolation and tangents.
+3. Optional X limits restrict analysis; column operations add calculated result columns.
+4. Results shows fit parameters and uncertainties. Export a PDF report from File.
+Edit the table directly; paste blocks, sort by a header, and undo with Ctrl/Cmd+Z.
+Hover a row or graph point to locate its partner. Drag the divider to resize."""
 
 
 def ident(name):
@@ -158,6 +160,103 @@ def convert_dates(frame):
     return converted
 
 
+def analyze(action, x, y, value=None):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    valid = np.isfinite(x) & np.isfinite(y)
+    x, y = x[valid], y[valid]
+    if not len(y):
+        raise ValueError("The selected range has no valid data points.")
+    order = np.argsort(x, kind="stable")
+    x, y = x[order], y[order]
+    result = {"text": "", "plot": None}
+
+    if action == "Statistics":
+        sd = float(np.std(y, ddof=1)) if len(y) > 1 else 0.0
+        result["text"] = (
+            f"Points: {len(y)}\nMean: {np.mean(y):.8g}\nMedian: {np.median(y):.8g}\n"
+            f"Minimum: {np.min(y):.8g}\nMaximum: {np.max(y):.8g}\n"
+            f"Standard deviation: {sd:.8g}\nStandard error: {sd / np.sqrt(len(y)):.8g}"
+        )
+    elif action == "Histogram":
+        counts, edges = np.histogram(y, bins="auto")
+        centers = (edges[:-1] + edges[1:]) / 2
+        result["text"] = f"Histogram of {len(y)} points\nBin width: {edges[1]-edges[0]:.8g}"
+        result["plot"] = ("histogram", centers, counts, edges)
+    elif action == "FFT":
+        if len(x) < 2:
+            raise ValueError("FFT needs at least two points.")
+        dx = np.diff(x)
+        spacing = float(np.median(dx))
+        if spacing <= 0 or not np.allclose(dx, spacing, rtol=1e-3, atol=max(abs(spacing) * 1e-9, 1e-12)):
+            raise ValueError("FFT requires evenly spaced X values. Resample the data first.")
+        amplitudes = np.abs(np.fft.rfft(y - np.mean(y))) / len(y)
+        if len(y) > 1:
+            amplitudes[1:-1 if len(y) % 2 == 0 else None] *= 2
+        frequencies = np.fft.rfftfreq(len(y), d=spacing)
+        result["text"] = f"FFT of {len(y)} evenly spaced points\nSample spacing: {spacing:.8g}"
+        result["plot"] = ("fft", frequencies, amplitudes, None)
+    elif action == "Integral":
+        result["text"] = f"Trapezoidal integral: {trapezoid(y, x):.10g}"
+    elif action == "Interpolate":
+        if value is None or value < x.min() or value > x.max():
+            raise ValueError("Enter an X value inside the selected data range.")
+        if len(np.unique(x)) != len(x):
+            raise ValueError("Interpolation requires unique X values.")
+        result["text"] = f"Interpolated Y at X = {value:.8g}: {np.interp(value, x, y):.10g}"
+    elif action == "Tangent":
+        if value is None or value < x.min() or value > x.max():
+            raise ValueError("Enter an X value inside the selected data range.")
+        if len(np.unique(x)) < 2:
+            raise ValueError("Tangent requires at least two distinct X values.")
+        count = min(5, len(x))
+        nearest = np.argsort(np.abs(x - value), kind="stable")[:count]
+        slope, intercept = np.polyfit(x[nearest], y[nearest], 1)
+        y_value = float(slope * value + intercept)
+        result["text"] = f"Local linear tangent at X = {value:.8g}\nSlope: {slope:.10g}\nY: {y_value:.10g}"
+        result["plot"] = ("tangent", np.array([x.min(), x.max()]),
+                          slope * (np.array([x.min(), x.max()]) - value) + y_value, (value, y_value))
+    else:
+        raise ValueError(f"Unknown analysis: {action}")
+    return result
+
+
+def column_operation_values(operation, x, y, window=3):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    valid = np.isfinite(x) & np.isfinite(y)
+    indices = np.flatnonzero(valid)
+    if len(indices) < 2:
+        raise ValueError("At least two valid points are required.")
+    order = np.argsort(x[valid], kind="stable")
+    indices = indices[order]
+    xs, ys = x[indices], y[indices]
+    if operation in ("derivative", "second_derivative", "integral") and np.any(np.diff(xs) <= 0):
+        raise ValueError("X values must be distinct for this operation.")
+    if operation == "derivative":
+        values = np.gradient(ys, xs)
+        name = "derivative"
+    elif operation == "second_derivative":
+        values = np.gradient(np.gradient(ys, xs), xs)
+        name = "second_derivative"
+    elif operation == "integral":
+        values = np.concatenate([[0.0], np.cumsum((ys[:-1] + ys[1:]) * np.diff(xs) / 2)])
+        name = "integral"
+    elif operation == "smooth":
+        if window < 2 or window > len(ys):
+            raise ValueError("Smoothing window must be between 2 and the number of valid points.")
+        values = np.convolve(ys, np.ones(window) / window, mode="same")
+        name = f"smooth_{window}"
+    elif operation == "difference":
+        values = np.concatenate([[np.nan], np.diff(ys)])
+        name = "difference"
+    else:
+        raise ValueError(f"Unknown column operation: {operation}")
+    output = np.full(len(y), np.nan)
+    output[indices] = values
+    return name, output
+
+
 class Job(QtCore.QThread):
     """Runs fits away from the interface so large files do not freeze it."""
     def __init__(self, work):
@@ -204,6 +303,15 @@ class App(W.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Fitbench"); self.resize(1300, 800)
+        self.setStyleSheet("""
+            QTabBar::tab { background: #e9eef3; color: #23384d; padding: 8px 14px; }
+            QTabBar::tab:selected { background: #1f5f99; color: white; }
+            QTabWidget::pane { border: 1px solid #c8d0d8; }
+            QGroupBox { margin-top: 10px; padding-top: 8px; border: 1px solid #c8d0d8; }
+            QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #23384d; }
+            QPushButton { padding: 6px 10px; }
+            QLineEdit, QComboBox, QSpinBox { min-height: 26px; padding: 2px 6px; }
+        """)
         self.annotations, self.tangents = [], []
         L = np.arange(1, 7) * 0.2
         self.df = pd.DataFrame({"L": L, "L_err": 0.02, "T": [.91, 1.26, 1.56, 1.78, 2.02, 2.19], "T_err": 0.02})
@@ -260,8 +368,76 @@ class App(W.QMainWindow):
         self.eq = Figure(); results = W.QSplitter(QtCore.Qt.Vertical)
         results.addWidget(Canvas(self.eq)); results.addWidget(self.log)
         helpbox = W.QPlainTextEdit(HELP, readOnly=True)
+        analysis = W.QWidget()
+        analysis_layout = W.QVBoxLayout(analysis)
+        self.analysis_series_label = W.QLabel("Choose a series on the Graph tab.")
+        analysis_layout.addWidget(self.analysis_series_label)
+        analysis_layout.addWidget(W.QLabel("Optional X limits restrict analysis to points within the range."))
+        analysis_form = W.QGridLayout()
+        self.analysis_action = W.QComboBox()
+        self.analysis_action.addItems(["Statistics", "Histogram", "FFT", "Integral", "Interpolate", "Tangent"])
+        self.analysis_value = W.QLineEdit()
+        self.analysis_value.setPlaceholderText("For interpolation or tangent")
+        self.analysis_from = W.QLineEdit()
+        self.analysis_from.setPlaceholderText("Start X")
+        self.analysis_to = W.QLineEdit()
+        self.analysis_to.setPlaceholderText("End X")
+        self.analysis_run = W.QPushButton("Run analysis")
+        self.analysis_run.clicked.connect(self.run_selected_analysis)
+        analysis_form.addWidget(W.QLabel("Analysis"), 0, 0)
+        analysis_form.addWidget(self.analysis_action, 0, 1, 1, 2)
+        analysis_form.addWidget(self.analysis_run, 0, 3)
+        analysis_form.addWidget(W.QLabel("X value"), 1, 0)
+        analysis_form.addWidget(self.analysis_value, 1, 1)
+        analysis_form.addWidget(W.QLabel("Optional X range"), 1, 2)
+        analysis_form.addWidget(self.analysis_from, 1, 3)
+        analysis_form.addWidget(self.analysis_to, 1, 4)
+        analysis_layout.addLayout(analysis_form)
+        operation_group = W.QGroupBox("Create a column operation")
+        operation_form = W.QGridLayout(operation_group)
+        self.operation_action = W.QComboBox()
+        self.operation_action.addItems(["Derivative", "Second derivative", "Running integral", "Smoothed", "Row differences"])
+        self.operation_y = W.QComboBox()
+        self.operation_x = W.QComboBox()
+        self.operation_window = W.QSpinBox()
+        self.operation_window.setRange(2, 10000)
+        self.operation_window.setValue(3)
+        operation_button = W.QPushButton("Create column")
+        operation_button.clicked.connect(self.run_selected_column_operation)
+        operation_form.addWidget(W.QLabel("Operation"), 0, 0)
+        operation_form.addWidget(self.operation_action, 0, 1, 1, 3)
+        operation_form.addWidget(W.QLabel("Y column"), 1, 0)
+        operation_form.addWidget(self.operation_y, 1, 1)
+        operation_form.addWidget(W.QLabel("X column"), 1, 2)
+        operation_form.addWidget(self.operation_x, 1, 3)
+        operation_form.addWidget(W.QLabel("Smooth window"), 2, 0)
+        operation_form.addWidget(self.operation_window, 2, 1)
+        operation_form.addWidget(operation_button, 2, 2, 1, 2)
+        analysis_layout.addWidget(operation_group)
+        annotation_row = W.QHBoxLayout()
+        self.annotation_text = W.QLineEdit()
+        self.annotation_text.setPlaceholderText("Graph annotation")
+        self.annotation_x = W.QLineEdit()
+        self.annotation_x.setPlaceholderText("Annotation X")
+        add_annotation = W.QPushButton("Add annotation")
+        add_annotation.clicked.connect(self.add_graph_annotation)
+        clear_annotations = W.QPushButton("Clear annotations")
+        clear_annotations.clicked.connect(self.clear_graph_annotations)
+        clear_tangents = W.QPushButton("Clear tangent")
+        clear_tangents.clicked.connect(self.clear_graph_tangents)
+        for widget in (self.annotation_text, self.annotation_x, add_annotation, clear_annotations, clear_tangents):
+            annotation_row.addWidget(widget)
+        analysis_layout.addLayout(annotation_row)
+        self.analysis_output = W.QPlainTextEdit(readOnly=True)
+        self.analysis_output.setPlaceholderText("Analysis results will appear here.")
+        self.analysis_output.setMaximumBlockCount(1000)
+        analysis_layout.addWidget(self.analysis_output, 1)
+        self.analysis_figure = Figure()
+        self.analysis_canvas = Canvas(self.analysis_figure)
+        analysis_layout.addWidget(self.analysis_canvas, 2)
+        self.analysis_canvas.hide()
         self.tabs = W.QTabWidget()
-        for widget, name in [(graph, "Graph"), (results, "Results"), (helpbox, "Help")]:
+        for widget, name in [(graph, "Graph"), (analysis, "Analysis"), (results, "Results"), (helpbox, "Help")]:
             self.tabs.addTab(widget, name)
         split = W.QSplitter(); split.addWidget(self.table); split.addWidget(self.tabs)
         split.setSizes([500, 800]); self.setCentralWidget(split)
@@ -273,6 +449,7 @@ class App(W.QMainWindow):
         self.autosave_timer.setInterval(2000)
         self.autosave_timer.setSingleShot(True)
         self.autosave_timer.timeout.connect(self.autosave)
+        self.populate_operation_columns()
         for widget in (self.title, self.xlab, self.ylab, self.extrapolate,
                        self.theory, self.quantities):
             signal = widget.textChanged if hasattr(widget, "textChanged") else None
@@ -289,21 +466,7 @@ class App(W.QMainWindow):
                 "Data": [("Calculated column…", self.add_calc, ""), ("Set error column…", self.set_error, ""),
                          ("Rename column…", self.rename, ""), ("Delete column", self.delete_column, ""),
                          ("Add row", lambda: self.change(self.add_row), ""),
-                         ("Delete selected rows", self.delete_rows, ""),
-                         ("Derivative…", lambda: self.column_operation("derivative"), ""),
-                         ("Second derivative…", lambda: self.column_operation("second_derivative"), ""),
-                         ("Running integral…", lambda: self.column_operation("integral"), ""),
-                         ("Smoothed column…", lambda: self.column_operation("smooth"), ""),
-                         ("Row differences…", lambda: self.column_operation("difference"), "")],
-                "Analysis": [("Statistics", lambda: self.run_analysis("statistics"), ""),
-                             ("Histogram", lambda: self.run_analysis("histogram"), ""),
-                             ("FFT", lambda: self.run_analysis("fft"), ""),
-                             ("Integral", lambda: self.run_analysis("integral"), ""),
-                             ("Interpolate", lambda: self.run_analysis("interpolate"), ""),
-                             ("Tangent", lambda: self.run_analysis("tangent"), ""),
-                             ("Add annotation", lambda: self.run_analysis("annotation"), ""),
-                             ("Clear annotations", lambda: self.run_analysis("clear_annotations"), ""),
-                             ("Clear tangents", lambda: self.run_analysis("clear_tangents"), "")]}
+                         ("Delete selected rows", self.delete_rows, "")]}
         for title, actions in spec.items():
             menu = self.menuBar().addMenu(title)
             for text, fn, key in actions:
@@ -373,6 +536,7 @@ class App(W.QMainWindow):
         self.which.blockSignals(True); self.which.clear()
         self.which.addItems([f"{n + 1}: {s['y']} vs {s['x']}" for n, s in enumerate(self.series)])
         self.which.setCurrentIndex(min(i, len(self.series) - 1)); self.which.blockSignals(False)
+        self.populate_operation_columns()
         self.show_series(); self.draw_fits()
 
     # ---- editing ----
@@ -473,122 +637,140 @@ class App(W.QMainWindow):
                     s[key] = "" if s[key] == col else s[key]
         self.change(do)
 
-    def column_operation(self, operation):
-        col = self.column()
-        x_items = ["(row number)", *[c for c in self.df.columns if c != col]]
-        xcol, ok = W.QInputDialog.getItem(self, "Column operation", "Order/coordinate column:",
-                                          x_items, 0, False)
-        if not ok:
+    def populate_operation_columns(self):
+        if not hasattr(self, "operation_y"):
             return
-        window = 3
-        if operation == "smooth":
-            text, ok = W.QInputDialog.getText(self, "Smoothed column", "Window points:", text="3")
-            if not ok:
-                return
-            try:
-                window = max(2, int(text))
-            except ValueError:
-                raise ValueError("window must be a whole number")
+        columns = list(self.df.columns)
+        selected = self.series[self.which.currentIndex()] if self.series and self.which.currentIndex() >= 0 else {}
+        for box, preferred in ((self.operation_y, selected.get("y")), (self.operation_x, selected.get("x"))):
+            current = box.currentText()
+            box.blockSignals(True)
+            box.clear()
+            box.addItems(columns)
+            if current in columns:
+                box.setCurrentText(current)
+            elif preferred in columns:
+                box.setCurrentText(preferred)
+            box.blockSignals(False)
 
-        def do():
-            y = self.numbers(col)
-            x = np.arange(len(y), dtype=float) if xcol == "(row number)" else self.numbers(xcol)
-            finite = np.isfinite(x) & np.isfinite(y)
-            xf, yf = x[finite], y[finite]
-            order = np.argsort(xf)
-            xf, yf = xf[order], yf[order]
-            if operation == "derivative":
-                values = np.gradient(yf, xf) if len(yf) > 1 else np.zeros_like(yf)
-                name = f"{col}_derivative"
-            elif operation == "second_derivative":
-                first = np.gradient(yf, xf) if len(yf) > 1 else np.zeros_like(yf)
-                values = np.gradient(first, xf) if len(yf) > 1 else np.zeros_like(yf)
-                name = f"{col}_second_derivative"
-            elif operation == "integral":
-                values = np.concatenate([[0.0], np.cumsum((yf[:-1] + yf[1:]) * np.diff(xf) / 2)]) if len(yf) > 1 else np.zeros_like(yf)
-                name = f"{col}_integral"
-            elif operation == "smooth":
-                kernel = np.ones(window) / window
-                values = np.convolve(yf, kernel, mode="same")
-                name = f"{col}_smooth_{window}"
-            else:
-                values = np.concatenate([[np.nan], np.diff(yf)])
-                name = f"{col}_difference"
-            base = name
-            k = 2
-            while name in self.df.columns:
-                name, k = f"{base}_{k}", k + 1
-            result = pd.Series(np.nan, index=self.df.index)
-            result.iloc[np.flatnonzero(finite)[order]] = values
-            self.df[name] = result
-        self.change(do)
+    def run_selected_column_operation(self):
+        target, coordinate = self.operation_y.currentText(), self.operation_x.currentText()
+        if not target or not coordinate:
+            self.analysis_output.setPlainText("Load data with numeric columns first.")
+            return
+        action = {
+            "Derivative": "derivative",
+            "Second derivative": "second_derivative",
+            "Running integral": "integral",
+            "Smoothed": "smooth",
+            "Row differences": "difference",
+        }[self.operation_action.currentText()]
+        try:
+            name, values = column_operation_values(
+                action, self.numbers(coordinate), self.numbers(target), self.operation_window.value()
+            )
+            base, column_name, suffix = f"{target}_{name}", f"{target}_{name}", 2
+            while column_name in self.df.columns:
+                column_name, suffix = f"{base}_{suffix}", suffix + 1
+            self.change(lambda: self.df.__setitem__(column_name, values))
+            self.analysis_output.setPlainText(f"Created column: {column_name}")
+        except Exception as e:
+            self.analysis_output.setPlainText(f"Column operation failed:\n{e}")
 
-    def run_analysis(self, action):
-        i = self.which.currentIndex()
-        if i < 0:
-            raise ValueError("Add or select a data series first.")
-        s = self.series[i]
-        data, _ = self.arrays(s)
+    def add_graph_annotation(self):
+        try:
+            if self.which.currentIndex() < 0:
+                raise ValueError("Add a data series on the Graph tab first.")
+            if not self.annotation_text.text().strip():
+                raise ValueError("Enter annotation text.")
+            xvalue = float(self.annotation_x.text())
+            data, _ = self.arrays(self.series[self.which.currentIndex()])
+            x, y = data[0], data[1]
+            if x is None or y is None or not x.min() <= xvalue <= x.max():
+                raise ValueError("Annotation X must be within the selected series.")
+            order = np.argsort(x, kind="stable")
+            yvalue = float(np.interp(xvalue, x[order], y[order]))
+            self.annotations.append((xvalue, yvalue, self.annotation_text.text().strip()))
+            self.draw()
+            self.analysis_output.setPlainText(f"Added annotation at X = {xvalue:g}.")
+        except Exception as e:
+            self.analysis_output.setPlainText(f"Could not add annotation:\n{e}")
+
+    def clear_graph_annotations(self):
+        self.annotations.clear()
+        self.draw()
+
+    def clear_graph_tangents(self):
+        self.tangents.clear()
+        self.draw()
+
+    def run_selected_analysis(self):
+        index = self.which.currentIndex()
+        if index < 0:
+            self.analysis_output.setPlainText("Add a data series on the Graph tab first.")
+            return
+        data, _ = self.arrays(self.series[index])
         x, y = data[0], data[1]
-        if x is None or y is None or len(x) == 0:
-            raise ValueError("The selected series has no numeric points.")
-        order = np.argsort(x)
-        x, y = x[order], y[order]
-        text = ""
-        if action == "statistics":
-            text = (f"n = {len(y)}\nmean = {np.mean(y):.8g}\nmedian = {np.median(y):.8g}\n"
-                    f"minimum = {np.min(y):.8g}\nmaximum = {np.max(y):.8g}\n"
-                    f"standard deviation = {np.std(y, ddof=1) if len(y)>1 else 0:.8g}\n"
-                    f"standard error = {np.std(y, ddof=1)/np.sqrt(len(y)) if len(y)>1 else 0:.8g}")
-        elif action == "histogram":
-            counts, edges = np.histogram(y, bins="auto")
-            text = "Histogram\n" + "\n".join(f"[{edges[j]:.8g}, {edges[j+1]:.8g})  {counts[j]}" for j in range(len(counts)))
-        elif action == "fft":
-            spacing = float(np.median(np.diff(x))) if len(x) > 1 else 1.0
-            values = np.abs(np.fft.rfft(y - np.mean(y)))
-            freqs = np.fft.rfftfreq(len(y), d=spacing if spacing > 0 else 1.0)
-            text = "Frequency\tAmplitude\n" + "\n".join(f"{f:.8g}\t{a:.8g}" for f, a in zip(freqs, values))
-        elif action == "integral":
-            text = f"Trapezoidal integral = {np.trapz(y, x):.10g}"
-        elif action == "interpolate":
-            value, ok = W.QInputDialog.getDouble(self, "Interpolate", "x value:", float(np.median(x)),
-                                                 float(np.min(x)), float(np.max(x)), 8)
-            if ok:
-                text = f"Interpolated y at x={value:.8g}: {np.interp(value, x, y):.10g}"
-        elif action == "tangent":
-            value, ok = W.QInputDialog.getDouble(self, "Tangent", "x value:", float(np.median(x)),
-                                                 float(np.min(x)), float(np.max(x)), 8)
-            if ok:
-                nearest = np.argsort(np.abs(x-value))[:min(5, len(x))]
-                co = np.polyfit(x[nearest], y[nearest], 1)
-                intercept = co[1] - co[0]*value
-                text = f"Tangent at x={value:.8g}: y = {co[0]:.8g}*(x-{value:.8g}) + {np.polyval(co,value):.8g}"
-                self.tangents.append((co[0], value, float(np.polyval(co, value))))
-                self.draw()
-        elif action == "annotation":
-            value, ok = W.QInputDialog.getText(self, "Annotation", "Text:")
-            if ok and value.strip():
-                if not hasattr(self, "annotations"):
-                    self.annotations = []
-                xvalue, ok2 = W.QInputDialog.getDouble(self, "Annotation", "x position:",
-                                                       float(np.median(x)), float(np.min(x)), float(np.max(x)), 8)
-                if ok2:
-                    yvalue = float(np.interp(xvalue, x, y))
-                    self.annotations.append((xvalue, yvalue, value.strip()))
-                    self.draw()
-        elif action == "clear_annotations":
-            self.annotations = []
-            self.draw()
-        elif action == "clear_tangents":
-            self.tangents = []
-            self.draw()
-        if text:
-            self.log.setPlainText(self.log.toPlainText() + "\n\n" + text)
+        if x is None or y is None:
+            self.analysis_output.setPlainText("The selected series needs numeric X and Y columns.")
+            return
+        try:
+            if bool(self.analysis_from.text().strip()) != bool(self.analysis_to.text().strip()):
+                raise ValueError("Enter both ends of the X range, or leave both empty.")
+            if self.analysis_from.text().strip():
+                lo, hi = float(self.analysis_from.text()), float(self.analysis_to.text())
+                if lo > hi:
+                    raise ValueError("The range start must not exceed its end.")
+                keep = (x >= lo) & (x <= hi)
+                x, y = x[keep], y[keep]
+            action = self.analysis_action.currentText()
+            value = float(self.analysis_value.text()) if self.analysis_value.text().strip() else None
+            result = analyze(action, x, y, value)
+            self.analysis_output.setPlainText(result["text"])
+            self.draw_analysis_result(result.get("plot"), x, y)
+        except Exception as e:
+            self.analysis_output.setPlainText(f"Analysis failed:\n{e}")
+            self.analysis_figure.clear()
+            self.analysis_canvas.hide()
+            self.analysis_canvas.draw_idle()
+
+    def draw_analysis_result(self, plot, x, y):
+        self.analysis_canvas.setVisible(plot is not None)
+        if plot is None:
+            return
+        self.analysis_figure.clear()
+        ax = self.analysis_figure.subplots()
+        kind, a, b, extra = plot
+        if kind == "histogram":
+            edges = extra
+            ax.hist(y, bins=edges, color=COLORS[0], edgecolor="white")
+            ax.set_xlabel("Y")
+            ax.set_ylabel("Count")
+            ax.set_title("Histogram")
+        elif kind == "fft":
+            ax.plot(a, b, color=COLORS[0])
+            ax.set_xlabel("Frequency")
+            ax.set_ylabel("Amplitude")
+            ax.set_title("FFT")
+        elif kind == "tangent":
+            ax.scatter(x, y, s=18, color=COLORS[0], label="Data")
+            ax.plot(a, b, "--", color=COLORS[1], label="Local tangent")
+            ax.scatter([extra[0]], [extra[1]], marker="D", color=COLORS[1])
+            ax.set_xlabel(self.xlab.text() or "X")
+            ax.set_ylabel(self.ylab.text() or "Y")
+            ax.legend(frameon=False)
+        self.analysis_figure.tight_layout()
+        self.analysis_canvas.draw_idle()
 
     # ---- series ----
     def show_series(self, *_):
         i, cols = self.which.currentIndex(), list(self.df.columns)
         s = self.series[i] if i >= 0 else dict(x=cols[0], y=cols[-1], xe="", ye="", model="", guess="")
+        if hasattr(self, "analysis_series_label"):
+            self.analysis_series_label.setText(
+                f"Using series {i + 1}: {s['y']} vs {s['x']}" if i >= 0
+                else "Choose a series on the Graph tab."
+            )
         for key, box in self.boxes.items():
             box.clear(); box.addItems((["(none)"] if key.endswith("e") else []) + cols)
             box.setCurrentText(s[key] or "(none)")
@@ -958,7 +1140,13 @@ class App(W.QMainWindow):
             return
         path = self.save_path(path, ".pdf")
         with PdfPages(path) as pdf:
-            pdf.savefig(self.fig); pdf.savefig(self.eq)
+            pdf.savefig(self.fig); pdf.savefig(self.eq); pdf.savefig(self.analysis_figure)
+            analysis_lines = self.analysis_output.toPlainText().splitlines()
+            if analysis_lines:
+                page = Figure(figsize=(8.27, 11.69))
+                page.text(.08, .95, "Analysis\n\n" + "\n".join(analysis_lines), va="top",
+                          family="monospace", fontsize=10, parse_math=False)
+                pdf.savefig(page)
             lines = self.log.toPlainText().split("\n")
             for start in range(0, len(lines), 55):
                 page = Figure(figsize=(8.27, 11.69))

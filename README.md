@@ -28,8 +28,10 @@ The result is in the dist folder. It is unsigned, so macOS and Windows may warn 
 - Decimal comma support and automatic date/clock-to-numeric conversion
 - Undo/redo, block paste, row deletion, sorting and calculated or derived columns
 - Linear, polynomial, power, exponential, Gaussian and sine fitting with uncertainties
-- Residual plots, model comparison, theory lines, extrapolation and derived quantities
-- Statistics, histogram, FFT, integration, interpolation, tangent and graph annotations
+- Residual plots, model comparison, theory lines, extrapolation and covariance-based derived quantities
+- Analysis tab with statistics, histogram, uniformly sampled FFT, integration, interpolation and tangent
+- Optional X-range selection and graph annotations
+- Column operations: derivative, second derivative, running integral, smoothing and row differences
 - PDF reports, CSV export and JSON session export
 - Autosave to `~/.fitbench` or a folder selected in the File menu
 - The table shows up to 5,000 rows at once while keeping all rows in the dataset
