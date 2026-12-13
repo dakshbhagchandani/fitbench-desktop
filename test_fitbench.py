@@ -28,6 +28,61 @@ class FitTests(unittest.TestCase):
         self.assertTrue(result["weighted"])
         self.assertGreaterEqual(result["dof"], 1)
 
+    def test_weighted_line_matches_closed_form_wls_and_covariance(self):
+        x = np.array([0.0, 1.0, 2.0, 4.0, 5.0])
+        y = np.array([1.2, 2.7, 5.1, 8.6, 11.4])
+        errors = np.array([0.2, 0.5, 0.3, 0.8, 0.4])
+        design = np.column_stack((np.ones_like(x), x))
+        weights = 1 / errors**2
+        expected_cov = np.linalg.inv(design.T @ (weights[:, None] * design))
+        expected_params = expected_cov @ design.T @ (weights * y)
+
+        result = fitbench.fit(fitbench.MODELS["Line"], x, y, None, errors)
+
+        np.testing.assert_allclose(result["p"], expected_params, rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(result["cov"], expected_cov, rtol=1e-7, atol=1e-9)
+        self.assertAlmostEqual(result["chi"], np.sum(((y - design @ expected_params) / errors) ** 2), places=8)
+
+    def test_unweighted_line_covariance_matches_residual_scaled_ols(self):
+        x = np.array([0.0, 1.0, 2.0, 4.0, 5.0])
+        y = np.array([1.2, 2.7, 5.1, 8.6, 11.4])
+        design = np.column_stack((np.ones_like(x), x))
+        expected_params = np.linalg.lstsq(design, y, rcond=None)[0]
+        residuals = y - design @ expected_params
+        expected_cov = (residuals @ residuals / (len(x) - 2)) * np.linalg.inv(design.T @ design)
+
+        result = fitbench.fit(fitbench.MODELS["Line"], x, y, None, None)
+
+        np.testing.assert_allclose(result["p"], expected_params, rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(result["cov"], expected_cov, rtol=1e-7, atol=1e-9)
+
+    def test_linear_prediction_band_matches_analytic_covariance(self):
+        x = np.array([0.0, 1.0, 2.0, 4.0, 5.0])
+        y = np.array([1.2, 2.7, 5.1, 8.6, 11.4])
+        errors = np.array([0.2, 0.5, 0.3, 0.8, 0.4])
+        result = fitbench.fit(fitbench.MODELS["Line"], x, y, None, errors)
+        xs = np.array([0.5, 2.5, 4.5])
+        gradient = np.column_stack((np.ones_like(xs), xs))
+        expected = np.sqrt(np.einsum("ij,jk,ik->i", gradient, result["cov"], gradient))
+
+        np.testing.assert_allclose(fitbench.band(result, xs), expected, rtol=1e-5, atol=1e-8)
+
+    def test_derived_quantity_uses_off_diagonal_covariance(self):
+        names = ["c", "m"]
+        params = np.array([3.0, 2.0])
+        covariance = np.array([[4.0, 1.0], [1.0, 9.0]])
+
+        value, error, _ = fitbench.quantity_with_uncertainty("2*c + m", names, params, covariance)
+
+        self.assertEqual(value, 8.0)
+        self.assertAlmostEqual(error, np.sqrt(29.0))
+        with self.assertRaisesRegex(ValueError, "unknown fitted parameter"):
+            fitbench.quantity_with_uncertainty("m + missing", names, params, covariance)
+
+    def test_negative_fit_error_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "must not be negative"):
+            fitbench.fit(fitbench.MODELS["Line"], [1, 2, 3], [3, 5, 7], None, [0.1, -0.2, 0.1])
+
     def test_semicolon_decimal_csv(self):
         frame = fitbench.parse_csv_text("Time;Length;Length_error\n1;2,50;0,01\n2;3,50;0,02\n")
         self.assertEqual(list(frame.columns), ["Time", "Length", "Length_error"])
@@ -143,7 +198,11 @@ class GuiTests(unittest.TestCase):
     def test_analysis_tab_has_discoverable_controls(self):
         window = fitbench.App()
         names = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+        self.assertEqual(names[0], "Data")
+        self.assertEqual(names[1], "Graph")
         self.assertIn("Analysis", names)
+        self.assertEqual(window.data_summary.text(), "6 rows · 6 columns · 6 numeric")
+        self.assertTrue(window.open_csv_button.isEnabled())
         self.assertEqual(window.analysis_action.count(), 6)
         self.assertTrue(window.analysis_run.isEnabled())
         self.assertEqual(window.operation_y.currentText(), "T_sq")
@@ -157,6 +216,24 @@ class GuiTests(unittest.TestCase):
         window.operation_x.setCurrentText("L")
         window.run_selected_column_operation()
         self.assertIn("T_sq_derivative", window.df.columns)
+        window.close()
+        self.qt_app.processEvents()
+
+    def test_results_show_covariance_propagated_derived_quantity(self):
+        window = fitbench.App()
+        window.quantities.setPlainText("q = 2*c + m")
+        window.results = [{
+            "y": "Y", "x": "X", "rows": np.arange(3),
+            "fit": {
+                "expr": fitbench.parse("m*x+c"), "names": ["c", "m"],
+                "p": np.array([3.0, 2.0]), "cov": np.array([[4.0, 1.0], [1.0, 9.0]]),
+                "weighted": False,
+            },
+        }]
+
+        window.write_results()
+
+        self.assertIn(f"q = {fitbench.pm(8.0, np.sqrt(29.0))}", window.log.toPlainText())
         window.close()
         self.qt_app.processEvents()
 

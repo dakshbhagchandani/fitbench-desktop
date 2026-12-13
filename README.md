@@ -44,3 +44,8 @@ public `mwaskom/seaborn-data` repository:
 https://github.com/mwaskom/seaborn-data
 
 These datasets are fetched for validation, not bundled with Fitbench.
+
+The automated tests also compare weighted and unweighted linear fits and
+parameter covariance against closed-form least-squares results. They verify
+prediction-band uncertainty and derived-quantity propagation, including
+off-diagonal covariance terms.

@@ -19,7 +19,7 @@ FUNCS = {n: getattr(sp, n) for n in "sin cos tan asin acos atan sinh cosh tanh e
 MODELS = {"(no fit)": "", "Line": "m*x + c", "Through origin": "m*x", "Quadratic": "a*x^2 + b*x + c",
           "Power": "A*x^n", "Exponential": "A*exp(k*x)", "Gaussian": "A*exp(-(x-mu)^2/(2*s^2)) + c",
           "Sine": "A*sin(w*x + p) + c"}
-HELP = """1. Open a CSV from File, then choose X, Y, errors and a model on Graph.
+HELP = """1. Open a CSV from Data or File, then choose X, Y, errors and a model on Graph.
 2. Use Analysis for statistics, histograms, FFT, integral, interpolation and tangents.
 3. Optional X limits restrict analysis; column operations add calculated result columns.
 4. Results shows fit parameters and uncertainties. Export a PDF report from File.
@@ -64,6 +64,20 @@ def guess(src, x, y):
 
 
 def fit(src, x, y, xe, ye, start=""):
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if x.ndim != 1 or y.ndim != 1 or x.shape != y.shape:
+        raise ValueError("X and Y must be one-dimensional arrays of equal length")
+    for label, errors in (("X", xe), ("Y", ye)):
+        if errors is not None:
+            errors = np.asarray(errors, dtype=float)
+            if errors.ndim != 1 or errors.shape != x.shape:
+                raise ValueError(f"{label} errors must match the data")
+            if np.any(errors < 0):
+                raise ValueError(f"{label} errors must not be negative")
+            if label == "X":
+                xe = errors
+            else:
+                ye = errors
     expr = parse(src)
     X = sp.Symbol("x")
     names = sorted(str(s) for s in expr.free_symbols if s != X)
@@ -91,6 +105,33 @@ def fit(src, x, y, xe, ye, start=""):
                 aic=(chi if weighted else len(x) * np.log(chi / len(x) + 1e-300)) + 2 * len(p))
 
 
+def quantity_with_uncertainty(src, names, params, covariance):
+    expr = parse(src)
+    parameter_values = dict(zip(names, params))
+    used = sorted(map(str, expr.free_symbols))
+    unknown = [name for name in used if name not in parameter_values]
+    if unknown:
+        raise ValueError("unknown fitted parameter(s): " + ", ".join(unknown))
+    covariance = np.asarray(covariance, dtype=float)
+    if covariance.shape != (len(names), len(names)):
+        raise ValueError("parameter covariance has an invalid shape")
+    substitutions = {sp.Symbol(name): parameter_values[name] for name in used}
+    value = float(expr.subs(substitutions).evalf())
+    gradient = np.array([
+        float(sp.diff(expr, sp.Symbol(name)).subs(substitutions).evalf())
+        for name in used
+    ])
+    indices = [names.index(name) for name in used]
+    cov = covariance[np.ix_(indices, indices)]
+    variance = float(gradient @ cov @ gradient)
+    tolerance = 1e-12 * max(1.0, np.linalg.norm(cov) * np.dot(gradient, gradient))
+    if variance < -tolerance:
+        raise ValueError("derived quantity has negative variance")
+    if not np.isfinite(value) or not np.isfinite(variance):
+        raise ValueError("derived quantity is not finite")
+    return value, float(np.sqrt(max(variance, 0.0))), expr
+
+
 def band(r, xs):
     grads = []
     for j, v in enumerate(r["p"]):
@@ -98,7 +139,8 @@ def band(r, xs):
         q = r["p"].copy(); q[j] += h
         grads.append((r["f"](xs, q) - r["f"](xs, r["p"])) / h)
     G = np.array(grads)
-    return np.sqrt(np.abs(np.einsum("ik,ij,jk->k", G, r["cov"], G)))
+    variance = np.einsum("ik,ij,jk->k", G, r["cov"], G)
+    return np.sqrt(np.maximum(variance, 0.0))
 
 
 def pm(v, e):
@@ -323,6 +365,19 @@ class App(W.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Fitbench"); self.resize(1300, 800)
+        app = W.QApplication.instance()
+        app.setStyle("Fusion")
+        palette = QtGui.QPalette()
+        palette.setColor(QtGui.QPalette.ColorRole.Window, QtGui.QColor("#f4f6f8"))
+        palette.setColor(QtGui.QPalette.ColorRole.WindowText, QtGui.QColor("#23384d"))
+        palette.setColor(QtGui.QPalette.ColorRole.Base, QtGui.QColor("#ffffff"))
+        palette.setColor(QtGui.QPalette.ColorRole.AlternateBase, QtGui.QColor("#f0f3f6"))
+        palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("#23384d"))
+        palette.setColor(QtGui.QPalette.ColorRole.Button, QtGui.QColor("#e9eef3"))
+        palette.setColor(QtGui.QPalette.ColorRole.ButtonText, QtGui.QColor("#23384d"))
+        palette.setColor(QtGui.QPalette.ColorRole.Highlight, QtGui.QColor("#1f5f99"))
+        palette.setColor(QtGui.QPalette.ColorRole.HighlightedText, QtGui.QColor("#ffffff"))
+        app.setPalette(palette)
         self.setStyleSheet("""
             QTabBar::tab { background: #e9eef3; color: #23384d; padding: 8px 14px; }
             QTabBar::tab:selected { background: #1f5f99; color: white; }
@@ -330,7 +385,7 @@ class App(W.QMainWindow):
             QGroupBox { margin-top: 10px; padding-top: 8px; border: 1px solid #c8d0d8; }
             QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #23384d; }
             QPushButton { padding: 6px 10px; }
-            QLineEdit, QComboBox, QSpinBox { min-height: 26px; padding: 2px 6px; }
+            QLineEdit, QComboBox, QSpinBox, QPlainTextEdit { background: white; min-height: 26px; padding: 2px 6px; }
         """)
         self.annotations, self.tangents = [], []
         L = np.arange(1, 7) * 0.2
@@ -343,6 +398,8 @@ class App(W.QMainWindow):
         self.recalculate()
         self.model = Model(self)
         self.table = W.QTableView(); self.table.setModel(self.model); self.table.setMouseTracking(True)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setDefaultSectionSize(90)
         self.table.entered.connect(lambda i: self.mark(i.row()))
         self.table.selectionModel().currentRowChanged.connect(lambda i, _: self.mark(i.row()))
         self.table.horizontalHeader().sectionClicked.connect(self.sort)
@@ -364,30 +421,81 @@ class App(W.QMainWindow):
         self.extrapolate = W.QLineEdit()
         self.extrapolate.setPlaceholderText("x value")
         self.residuals = W.QCheckBox("Residual plot"); self.residuals.setChecked(True)
-        form = W.QGridLayout()
+        fit_group = W.QGroupBox("Fit setup")
+        form = W.QGridLayout(fit_group)
         fields = [("Series", self.which), ("X", self.boxes["x"]), ("Y", self.boxes["y"]), ("X error", self.boxes["xe"]),
-                  ("Y error", self.boxes["ye"]), ("Model", self.pick), ("Formula", self.formula),
-                  ("Guesses", self.start), ("Title", self.title), ("X label", self.xlab), ("Y label", self.ylab)]
+                  ("Y error", self.boxes["ye"]), ("Model", self.pick), ("Formula", self.formula), ("Guesses", self.start)]
         for n, (label, widget) in enumerate(fields):
             form.addWidget(W.QLabel(label), n // 2, 2 * (n % 2)); form.addWidget(widget, n // 2, 2 * (n % 2) + 1)
-        form.addWidget(W.QLabel("Theory lines"), 6, 0)
-        form.addWidget(self.theory, 6, 1)
-        form.addWidget(W.QLabel("Quantities"), 6, 2)
-        form.addWidget(self.quantities, 6, 3)
-        form.addWidget(W.QLabel("Extrapolate x"), 7, 0)
-        form.addWidget(self.extrapolate, 7, 1)
+        advanced_toggle = W.QToolButton()
+        advanced_toggle.setText("Figure and additional model options")
+        advanced_toggle.setCheckable(True)
+        advanced_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        advanced = W.QGroupBox("Additional options")
+        advanced_form = W.QGridLayout(advanced)
+        advanced_fields = [("Title", self.title), ("X label", self.xlab), ("Y label", self.ylab),
+                           ("Extrapolate X", self.extrapolate)]
+        for n, (label, widget) in enumerate(advanced_fields):
+            advanced_form.addWidget(W.QLabel(label), n // 2, 2 * (n % 2))
+            advanced_form.addWidget(widget, n // 2, 2 * (n % 2) + 1)
+        advanced_form.addWidget(W.QLabel("Theory lines"), 2, 0)
+        advanced_form.addWidget(self.theory, 2, 1)
+        advanced_form.addWidget(W.QLabel("Derived quantities"), 2, 2)
+        advanced_form.addWidget(self.quantities, 2, 3)
+        advanced.setVisible(False)
+
+        def toggle_advanced(visible):
+            advanced.setVisible(visible)
+            advanced_toggle.setArrowType(QtCore.Qt.DownArrow if visible else QtCore.Qt.RightArrow)
+
+        advanced_toggle.toggled.connect(toggle_advanced)
         buttons = W.QHBoxLayout()
         for text, fn in [("Plot and fit", self.apply), ("Add series", self.add_series),
                          ("Remove series", self.remove_series), ("Compare models", self.compare)]:
             b = W.QPushButton(text); b.clicked.connect(fn); buttons.addWidget(b)
         buttons.addWidget(self.residuals); self.residuals.toggled.connect(lambda _: self.draw())
-        graph = W.QWidget(); lay = W.QVBoxLayout(graph); lay.addLayout(form); lay.addLayout(buttons)
+        graph = W.QWidget(); lay = W.QVBoxLayout(graph)
+        lay.addWidget(fit_group); lay.addWidget(advanced_toggle); lay.addWidget(advanced); lay.addLayout(buttons)
         lay.addWidget(Toolbar(self.canvas, self)); lay.addWidget(self.canvas, 1)
 
         self.log = W.QPlainTextEdit(readOnly=True)
         self.eq = Figure(); results = W.QSplitter(QtCore.Qt.Vertical)
         results.addWidget(Canvas(self.eq)); results.addWidget(self.log)
         helpbox = W.QPlainTextEdit(HELP, readOnly=True)
+        data = W.QWidget()
+        data_layout = W.QVBoxLayout(data)
+        data_layout.addWidget(W.QLabel("Load and edit the dataset shown in the table on the left."))
+        self.data_summary = W.QLabel()
+        data_layout.addWidget(self.data_summary)
+        file_group = W.QGroupBox("Import and export")
+        file_layout = W.QGridLayout(file_group)
+        self.open_csv_button = W.QPushButton("Open CSV…")
+        self.save_csv_button = W.QPushButton("Save data as CSV…")
+        self.open_session_button = W.QPushButton("Open session…")
+        self.save_session_button = W.QPushButton("Save session…")
+        for button, fn in ((self.open_csv_button, self.open_csv), (self.save_csv_button, self.save_csv),
+                           (self.open_session_button, self.open_session), (self.save_session_button, self.save_session)):
+            button.clicked.connect(lambda _=False, fn=fn: self.safe(fn))
+        for n, button in enumerate((self.open_csv_button, self.save_csv_button,
+                                    self.open_session_button, self.save_session_button)):
+            file_layout.addWidget(button, n // 2, n % 2)
+        data_layout.addWidget(file_group)
+        edit_group = W.QGroupBox("Edit data")
+        edit_layout = W.QGridLayout(edit_group)
+        edit_actions = [
+            ("Calculated column…", self.add_calc), ("Set error column…", self.set_error),
+            ("Rename column…", self.rename), ("Delete column", self.delete_column),
+            ("Add row", lambda: self.change(self.add_row)), ("Delete selected rows", self.delete_rows),
+            ("Undo", self.undo), ("Redo", self.redo),
+        ]
+        for n, (label, fn) in enumerate(edit_actions):
+            button = W.QPushButton(label)
+            button.clicked.connect(lambda _=False, fn=fn: self.safe(fn))
+            edit_layout.addWidget(button, n // 2, n % 2)
+        data_layout.addWidget(edit_group)
+        data_layout.addWidget(W.QLabel("Select a cell in the table before deleting rows or changing a column."))
+        data_layout.addStretch(1)
         analysis = W.QWidget()
         analysis_layout = W.QVBoxLayout(analysis)
         self.analysis_series_label = W.QLabel("Choose a series on the Graph tab.")
@@ -464,10 +572,11 @@ class App(W.QMainWindow):
         analysis_layout.addWidget(self.analysis_canvas, 2)
         self.analysis_canvas.hide()
         self.tabs = W.QTabWidget()
-        for widget, name in [(graph, "Graph"), (analysis, "Analysis"), (results, "Results"), (helpbox, "Help")]:
+        for widget, name in [(data, "Data"), (graph, "Graph"), (analysis, "Analysis"),
+                             (results, "Results"), (helpbox, "Help")]:
             self.tabs.addTab(widget, name)
         split = W.QSplitter(); split.addWidget(self.table); split.addWidget(self.tabs)
-        split.setSizes([500, 800]); self.setCentralWidget(split)
+        split.setSizes([560, 740]); self.setCentralWidget(split)
         self.autosave_status = W.QLabel("Autosave: ready")
         self.statusBar().addPermanentWidget(self.autosave_status)
         self.table_limit = 5000
@@ -559,6 +668,11 @@ class App(W.QMainWindow):
 
     def refresh(self):
         self.model.beginResetModel(); self.model.endResetModel()
+        if hasattr(self, "data_summary"):
+            numeric = int(sum(pd.api.types.is_numeric_dtype(self.df[col]) for col in self.df.columns))
+            self.data_summary.setText(
+                f"{len(self.df):,} rows · {len(self.df.columns):,} columns · {numeric:,} numeric"
+            )
         i = max(self.which.currentIndex(), 0)
         self.which.blockSignals(True); self.which.clear()
         self.which.addItems([f"{n + 1}: {s['y']} vs {s['x']}" for n, s in enumerate(self.series)])
@@ -960,32 +1074,15 @@ class App(W.QMainWindow):
             if not F:
                 text.append(r.get("error", "no fit")); continue
             maths.append(rf"y = {sp.latex(F['expr'])}")
-            text += [f"  {k} = {pm(v, np.sqrt(abs(F['cov'][j, j])))}" for j, (k, v) in
+            text += [f"  {k} = {pm(v, np.sqrt(max(F['cov'][j, j], 0.0)))}" for j, (k, v) in
                      enumerate(zip(F["names"], F["p"]))]
-            parameter_values = dict(zip(F["names"], F["p"]))
             for item in self.quantities.toPlainText().split(";"):
                 item = item.strip()
                 if "=" not in item:
                     continue
                 name, src = (part.strip() for part in item.split("=", 1))
                 try:
-                    expr = parse(src)
-                    used = [str(s) for s in expr.free_symbols]
-                    unknown = [k for k in used if k not in parameter_values]
-                    if unknown:
-                        raise ValueError("unknown fitted parameter(s): " + ", ".join(unknown))
-                    substitutions = {sp.Symbol(k): parameter_values[k] for k in used}
-                    value = float(expr.subs(substitutions).evalf())
-                    gradient = []
-                    for k in used:
-                        derivative = sp.diff(expr, sp.Symbol(k)).subs(substitutions)
-                        gradient.append(float(derivative.evalf()))
-                    cov_indices = [F["names"].index(k) for k in used]
-                    variance = 0.0
-                    for a, ka in enumerate(cov_indices):
-                        for b, kb in enumerate(cov_indices):
-                            variance += gradient[a] * F["cov"][ka, kb] * gradient[b]
-                    error = np.sqrt(abs(variance))
+                    value, error, expr = quantity_with_uncertainty(src, F["names"], F["p"], F["cov"])
                     text.append(f"  {name} = {pm(value, error)}")
                     maths.append(rf"{sp.latex(sp.Symbol(name))} = {sp.latex(expr)}")
                 except Exception as e:
@@ -1002,7 +1099,7 @@ class App(W.QMainWindow):
             if not F:
                 continue
             for j, name in enumerate(F["names"]):
-                error = np.sqrt(abs(F["cov"][j, j]))
+                error = np.sqrt(max(F["cov"][j, j], 0.0))
                 if np.isfinite(error) and error > 0:
                     repeated.setdefault(name, []).append((F["p"][j], error))
         if any(len(estimates) >= 2 for estimates in repeated.values()):
