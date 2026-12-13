@@ -1,0 +1,61 @@
+name: Desktop CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: ${{ matrix.os }} tests and package
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Run desktop tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest -v test_fitbench.py
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        run: pyinstaller --noconfirm --clean --windowed --name Fitbench fitbench.py
+      - name: Verify Windows app
+        if: runner.os == 'Windows'
+        shell: bash
+        run: test -f dist/Fitbench/Fitbench.exe
+      - name: Build macOS app
+        if: runner.os == 'macOS'
+        run: pyinstaller --noconfirm --clean --windowed --name Fitbench fitbench.py
+      - name: Verify macOS app
+        if: runner.os == 'macOS'
+        run: test -d dist/Fitbench.app
+      - name: Upload Windows app
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fitbench-Windows
+          path: dist/Fitbench/
+          if-no-files-found: error
+      - name: Upload macOS app
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fitbench-macOS
+          path: dist/Fitbench.app
+          if-no-files-found: error
