@@ -1,0 +1,6 @@
+PySide6
+matplotlib
+numpy
+pandas
+scipy
+sympy

@@ -1,2 +1,35 @@
-# fitbench-desktop
-Cross-platform Python desktop app for CSV analysis and curve fitting
+# Fitbench desktop
+
+Needs Python 3.10 or newer.
+
+## Run (macOS)
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install -r requirements.txt
+    python fitbench.py
+
+## Run (Windows, PowerShell)
+    py -m venv .venv
+    .venv\Scripts\python -m pip install -r requirements.txt
+    .venv\Scripts\python fitbench.py
+
+## Build an app
+Build on each system separately (a Mac cannot build the Windows app, or the reverse).
+
+    pip install pyinstaller            (Windows: .venv\Scripts\python -m pip install pyinstaller)
+    pyinstaller --windowed --name Fitbench fitbench.py
+                                       (Windows: .venv\Scripts\pyinstaller ...)
+
+The result is in the dist folder. It is unsigned, so macOS and Windows may warn on first launch.
+
+## Features
+
+- CSV, TSV and text-table import with comma, semicolon, tab and pipe delimiter detection
+- Decimal comma support and automatic date/clock-to-numeric conversion
+- Undo/redo, block paste, row deletion, sorting and calculated or derived columns
+- Linear, polynomial, power, exponential, Gaussian and sine fitting with uncertainties
+- Residual plots, model comparison, theory lines, extrapolation and derived quantities
+- Statistics, histogram, FFT, integration, interpolation, tangent and graph annotations
+- PDF reports, CSV export and JSON session export
+- Autosave to `~/.fitbench` or a folder selected in the File menu
+- The table shows up to 5,000 rows at once while keeping all rows in the dataset
