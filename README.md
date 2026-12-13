@@ -35,3 +35,12 @@ The result is in the dist folder. It is unsigned, so macOS and Windows may warn 
 - PDF reports, CSV export and JSON session export
 - Autosave to `~/.fitbench` or a folder selected in the File menu
 - The table shows up to 5,000 rows at once while keeping all rows in the dataset
+
+## Public dataset checks
+
+The app's CSV import, fitting, analysis and PDF export were exercised with
+Anscombe's quartet, Iris and monthly airline passenger datasets from the
+public `mwaskom/seaborn-data` repository:
+https://github.com/mwaskom/seaborn-data
+
+These datasets are fetched for validation, not bundled with Fitbench.

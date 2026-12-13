@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np, pandas as pd, sympy as sp, matplotlib
 from scipy.optimize import least_squares
 from scipy.integrate import trapezoid
+from scipy.signal import detrend as linear_detrend
 from scipy.stats import chi2 as chi2_dist
 from sympy.parsing.sympy_parser import parse_expr, standard_transformations, convert_xor
 from PySide6 import QtCore, QtGui, QtWidgets as W
@@ -124,7 +125,15 @@ def parse_csv_text(text):
     frame = pd.read_csv(io.StringIO("\n".join(lines)), sep=sep, decimal=decimal)
     frame = frame.dropna(axis=1, how="all")
     for c in frame.columns:
-        frame[c] = pd.to_numeric(frame[c].astype(str).str.replace(",", ".", regex=False), errors="coerce")
+        if pd.api.types.is_numeric_dtype(frame[c]):
+            continue
+        values = frame[c].astype("string").str.strip()
+        if sep in (";", "\t", "|"):
+            values = values.str.replace(",", ".", regex=False)
+        converted = pd.to_numeric(values, errors="coerce")
+        nonempty = values.notna() & values.ne("")
+        if nonempty.any() and converted[nonempty].notna().all():
+            frame[c] = converted
     frame.columns = [ident(c) for c in frame.columns]
     unique = []
     used = set()
@@ -160,7 +169,7 @@ def convert_dates(frame):
     return converted
 
 
-def analyze(action, x, y, value=None):
+def analyze(action, x, y, value=None, detrend=False):
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     valid = np.isfinite(x) & np.isfinite(y)
@@ -190,30 +199,41 @@ def analyze(action, x, y, value=None):
         spacing = float(np.median(dx))
         if spacing <= 0 or not np.allclose(dx, spacing, rtol=1e-3, atol=max(abs(spacing) * 1e-9, 1e-12)):
             raise ValueError("FFT requires evenly spaced X values. Resample the data first.")
-        amplitudes = np.abs(np.fft.rfft(y - np.mean(y))) / len(y)
+        signal = linear_detrend(y, type="linear") if detrend else y - np.mean(y)
+        amplitudes = np.abs(np.fft.rfft(signal)) / len(y)
         if len(y) > 1:
             amplitudes[1:-1 if len(y) % 2 == 0 else None] *= 2
         frequencies = np.fft.rfftfreq(len(y), d=spacing)
-        result["text"] = f"FFT of {len(y)} evenly spaced points\nSample spacing: {spacing:.8g}"
+        trend_text = "Linear trend removed" if detrend else "Mean removed"
+        result["text"] = f"FFT of {len(y)} evenly spaced points\nSample spacing: {spacing:.8g}\n{trend_text}"
         result["plot"] = ("fft", frequencies, amplitudes, None)
     elif action == "Integral":
         result["text"] = f"Trapezoidal integral: {trapezoid(y, x):.10g}"
     elif action == "Interpolate":
         if value is None or value < x.min() or value > x.max():
             raise ValueError("Enter an X value inside the selected data range.")
-        if len(np.unique(x)) != len(x):
-            raise ValueError("Interpolation requires unique X values.")
-        result["text"] = f"Interpolated Y at X = {value:.8g}: {np.interp(value, x, y):.10g}"
+        unique, inverse, counts = np.unique(x, return_inverse=True, return_counts=True)
+        if np.any(counts > 1):
+            means = np.bincount(inverse, weights=y) / counts
+            interpolated = np.interp(value, unique, means)
+            note = "\nRepeated X values averaged before interpolation."
+        else:
+            interpolated = np.interp(value, unique, y)
+            note = ""
+        result["text"] = f"Interpolated Y at X = {value:.8g}: {interpolated:.10g}{note}"
     elif action == "Tangent":
         if value is None or value < x.min() or value > x.max():
             raise ValueError("Enter an X value inside the selected data range.")
-        if len(np.unique(x)) < 2:
+        unique, inverse, counts = np.unique(x, return_inverse=True, return_counts=True)
+        if len(unique) < 2:
             raise ValueError("Tangent requires at least two distinct X values.")
-        count = min(5, len(x))
-        nearest = np.argsort(np.abs(x - value), kind="stable")[:count]
-        slope, intercept = np.polyfit(x[nearest], y[nearest], 1)
+        means = np.bincount(inverse, weights=y) / counts
+        count = min(5, len(unique))
+        nearest = np.argsort(np.abs(unique - value), kind="stable")[:count]
+        slope, intercept = np.polyfit(unique[nearest], means[nearest], 1)
         y_value = float(slope * value + intercept)
-        result["text"] = f"Local linear tangent at X = {value:.8g}\nSlope: {slope:.10g}\nY: {y_value:.10g}"
+        duplicate_note = "\nRepeated X values averaged before fitting." if np.any(counts > 1) else ""
+        result["text"] = f"Local linear tangent at X = {value:.8g}\nSlope: {slope:.10g}\nY: {y_value:.10g}{duplicate_note}"
         result["plot"] = ("tangent", np.array([x.min(), x.max()]),
                           slope * (np.array([x.min(), x.max()]) - value) + y_value, (value, y_value))
     else:
@@ -382,6 +402,12 @@ class App(W.QMainWindow):
         self.analysis_from.setPlaceholderText("Start X")
         self.analysis_to = W.QLineEdit()
         self.analysis_to.setPlaceholderText("End X")
+        self.fft_detrend = W.QCheckBox("Remove linear trend for FFT")
+        self.fft_detrend.setChecked(True)
+        self.fft_detrend.setVisible(False)
+        self.analysis_action.currentTextChanged.connect(
+            lambda text: self.fft_detrend.setVisible(text == "FFT")
+        )
         self.analysis_run = W.QPushButton("Run analysis")
         self.analysis_run.clicked.connect(self.run_selected_analysis)
         analysis_form.addWidget(W.QLabel("Analysis"), 0, 0)
@@ -392,6 +418,7 @@ class App(W.QMainWindow):
         analysis_form.addWidget(W.QLabel("Optional X range"), 1, 2)
         analysis_form.addWidget(self.analysis_from, 1, 3)
         analysis_form.addWidget(self.analysis_to, 1, 4)
+        analysis_form.addWidget(self.fft_detrend, 2, 0, 1, 3)
         analysis_layout.addLayout(analysis_form)
         operation_group = W.QGroupBox("Create a column operation")
         operation_form = W.QGridLayout(operation_group)
@@ -725,7 +752,7 @@ class App(W.QMainWindow):
                 x, y = x[keep], y[keep]
             action = self.analysis_action.currentText()
             value = float(self.analysis_value.text()) if self.analysis_value.text().strip() else None
-            result = analyze(action, x, y, value)
+            result = analyze(action, x, y, value, detrend=self.fft_detrend.isChecked())
             self.analysis_output.setPlainText(result["text"])
             self.draw_analysis_result(result.get("plot"), x, y)
         except Exception as e:
@@ -1043,8 +1070,6 @@ class App(W.QMainWindow):
         if converted:
             new.rename(columns=converted, inplace=True)
             names = list(new.columns)
-        for c in new.select_dtypes("object").columns:
-            new[c] = pd.to_numeric(new[c].astype(str).str.replace(",", ".", regex=False), errors="coerce")
 
         def do():
             if self.example:

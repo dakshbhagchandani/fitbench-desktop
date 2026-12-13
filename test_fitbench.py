@@ -37,6 +37,13 @@ class FitTests(unittest.TestCase):
         frame = fitbench.parse_csv_text("x|y|y\n1|2|3\n2|4|6\n")
         self.assertEqual(frame.columns.tolist(), ["x", "y", "y_1"])
 
+    def test_mixed_csv_preserves_categories_and_numeric_columns(self):
+        frame = fitbench.parse_csv_text(
+            "species,sepal_length,petal_length\nsetosa,5.1,1.4\nversicolor,7.0,4.7\n"
+        )
+        self.assertEqual(frame["species"].tolist(), ["setosa", "versicolor"])
+        self.assertEqual(frame["sepal_length"].tolist(), [5.1, 7.0])
+
     def test_clock_and_date_conversion(self):
         frame = pd.DataFrame({"clock": ["1:30", "2:00"], "date": ["2026-01-01", "2026-01-03"]})
         converted = fitbench.convert_dates(frame)
@@ -59,11 +66,24 @@ class FitTests(unittest.TestCase):
         tangent = fitbench.analyze("Tangent", x, y, 2.5)
         self.assertAlmostEqual(tangent["plot"][2][1] - tangent["plot"][2][0], 10.0)
 
+    def test_interpolation_averages_repeated_x_values(self):
+        result = fitbench.analyze("Interpolate", [1, 1, 2], [2, 4, 8], 1)
+        self.assertIn("3", result["text"])
+        self.assertIn("Repeated X values averaged", result["text"])
+        tangent = fitbench.analyze("Tangent", [0, 1, 1, 2, 3], [1, 3, 5, 5, 7], 1)
+        self.assertIn("Repeated X values averaged", tangent["text"])
+        self.assertTrue(np.all(np.isfinite(tangent["plot"][2])))
+
     def test_fft_requires_uniform_sampling_and_histogram_returns_plot(self):
         x = np.arange(8.0)
         y = np.sin(2 * np.pi * x / 4)
         result = fitbench.analyze("FFT", x, y)
         self.assertEqual(result["plot"][0], "fft")
+        trend = np.arange(144.0) * 0.3 + 5 * np.sin(2 * np.pi * np.arange(144.0) / 12)
+        detrended = fitbench.analyze("FFT", np.arange(144.0), trend, detrend=True)
+        freqs, amplitudes = detrended["plot"][1:3]
+        peak = freqs[np.argmax(amplitudes[1:]) + 1]
+        self.assertAlmostEqual(peak, 1 / 12, places=8)
         with self.assertRaisesRegex(ValueError, "evenly spaced"):
             fitbench.analyze("FFT", [0, 1, 2.3, 3], [1, 2, 1, 2])
         self.assertEqual(fitbench.analyze("Histogram", x, y)["plot"][0], "histogram")
@@ -80,7 +100,25 @@ class FitTests(unittest.TestCase):
 class GuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.test_home = tempfile.TemporaryDirectory()
+        cls.old_home = os.environ.get("HOME")
+        cls.old_xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["HOME"] = cls.test_home.name
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(cls.test_home.name, ".config")
         cls.qt_app = fitbench.W.QApplication.instance() or fitbench.W.QApplication([])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.qt_app.processEvents()
+        if cls.old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = cls.old_home
+        if cls.old_xdg_config_home is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = cls.old_xdg_config_home
+        cls.test_home.cleanup()
 
     def test_window_creates_and_save_extensions_are_added(self):
         window = fitbench.App()
@@ -131,6 +169,19 @@ class GuiTests(unittest.TestCase):
             window.report(path)
             self.assertTrue(os.path.isfile(path))
             self.assertGreater(os.path.getsize(path), 1000)
+        window.close()
+        self.qt_app.processEvents()
+
+    def test_csv_import_keeps_categorical_columns(self):
+        window = fitbench.App()
+        window.example = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mixed.csv")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write("group,x,y\nA,1,2.1\nB,2,4.0\n")
+            window.load_csv(path)
+            self.assertEqual(window.df["group"].tolist(), ["A", "B"])
+            self.assertEqual(window.df["x"].tolist(), [1.0, 2.0])
         window.close()
         self.qt_app.processEvents()
 
