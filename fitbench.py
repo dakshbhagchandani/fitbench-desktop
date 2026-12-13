@@ -1,6 +1,7 @@
 """Fitbench desktop: CSV tables, fitting with uncertainties, journal-style figures."""
-import io, json, re, sys
+import io, json, os, re, sys, time, uuid
 import csv
+from datetime import datetime
 from pathlib import Path
 import numpy as np, pandas as pd, sympy as sp, matplotlib
 from scipy.optimize import least_squares
@@ -13,6 +14,8 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as Canvas, NavigationToolbar2QT as Toolbar
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.mathtext import MathTextParser
+from collaboration import RelayClient
+from collab_protocol import MAX_MESSAGE_BYTES, create_invite, parse_invite
 
 COLORS = ["#e64b35", "#3c5488", "#00a087", "#4dbbd5", "#f39b7f", "#7e6148"]
 FUNCS = {n: getattr(sp, n) for n in "sin cos tan asin acos atan sinh cosh tanh exp log sqrt Abs".split()}
@@ -23,6 +26,7 @@ HELP = """1. Open a CSV from Data or File, then choose X, Y, errors and a model 
 2. Use Analysis for statistics, histograms, FFT, integral, interpolation and tangents.
 3. Optional X limits restrict analysis; column operations add calculated result columns.
 4. Results shows fit parameters and uncertainties. Export a PDF report from File.
+5. Host or join an encrypted session from Collaboration; invite codes grant file access.
 Edit the table directly; paste blocks, sort by a header, and undo with Ctrl/Cmd+Z.
 Hover a row or graph point to locate its partner. Drag the divider to resize."""
 
@@ -344,6 +348,10 @@ class Model(QtCore.QAbstractTableModel):
         if role in (QtCore.Qt.DisplayRole, QtCore.Qt.EditRole):
             v = self.app.df.iat[i.row(), i.column()]
             return "" if pd.isna(v) else f"{v:.10g}" if isinstance(v, (float, np.floating)) else str(v)
+        if role == QtCore.Qt.ItemDataRole.BackgroundRole:
+            for n, peer in enumerate(self.app.remote_peers.values()):
+                if peer.get("selection") == [i.row(), i.column()]:
+                    return QtGui.QColor(COLORS[n % len(COLORS)]).lighter(175)
 
     def headerData(self, k, side, role=QtCore.Qt.DisplayRole):
         if role == QtCore.Qt.DisplayRole:
@@ -388,6 +396,18 @@ class App(W.QMainWindow):
             QLineEdit, QComboBox, QSpinBox, QPlainTextEdit { background: white; min-height: 26px; padding: 2px 6px; }
         """)
         self.annotations, self.tangents = [], []
+        self.collab_client = None
+        self.collab_is_host = False
+        self.collab_id = uuid.uuid4().hex
+        self.collab_name = ""
+        self.collab_invite_code = ""
+        self.collab_revision = 0
+        self.collab_ready = False
+        self.collab_pending = None
+        self.collab_dirty = False
+        self._applying_shared_state = False
+        self.collab_comments = []
+        self.remote_peers = {}
         L = np.arange(1, 7) * 0.2
         self.df = pd.DataFrame({"L": L, "L_err": 0.02, "T": [.91, 1.26, 1.56, 1.78, 2.02, 2.19], "T_err": 0.02})
         self.df["T_sq"] = self.df["T"] ** 2
@@ -496,6 +516,41 @@ class App(W.QMainWindow):
         data_layout.addWidget(edit_group)
         data_layout.addWidget(W.QLabel("Select a cell in the table before deleting rows or changing a column."))
         data_layout.addStretch(1)
+        collaboration = W.QWidget()
+        collaboration_layout = W.QVBoxLayout(collaboration)
+        collaboration_layout.addWidget(W.QLabel(
+            "Share this dataset with invited collaborators. File contents and comments are end-to-end encrypted."
+        ))
+        self.collab_status = W.QLabel("Not sharing")
+        self.collab_peers_label = W.QLabel("No collaborators connected.")
+        self.collab_peers_label.setWordWrap(True)
+        collaboration_layout.addWidget(self.collab_status)
+        collaboration_layout.addWidget(self.collab_peers_label)
+        collaboration_buttons = W.QHBoxLayout()
+        for label, fn in (
+            ("Host session…", self.start_collaboration),
+            ("Join session…", self.join_collaboration),
+            ("Copy invite", self.copy_collaboration_invite),
+            ("End session", self.end_collaboration),
+        ):
+            button = W.QPushButton(label)
+            button.clicked.connect(lambda _=False, fn=fn: self.safe(fn))
+            collaboration_buttons.addWidget(button)
+        collaboration_layout.addLayout(collaboration_buttons)
+        collaboration_layout.addWidget(W.QLabel(
+            "Invite codes grant full access to the shared file. Share them privately; ending a session disconnects everyone."
+        ))
+        self.collab_comment_list = W.QListWidget()
+        self.collab_comment_list.setWordWrap(True)
+        collaboration_layout.addWidget(self.collab_comment_list, 1)
+        self.collab_comment_input = W.QPlainTextEdit()
+        self.collab_comment_input.setPlaceholderText("Write a comment for everyone in this session")
+        self.collab_comment_input.setMaximumHeight(90)
+        collaboration_layout.addWidget(self.collab_comment_input)
+        send_comment = W.QPushButton("Send comment")
+        send_comment.clicked.connect(self.add_collaboration_comment)
+        collaboration_layout.addWidget(send_comment)
+
         analysis = W.QWidget()
         analysis_layout = W.QVBoxLayout(analysis)
         self.analysis_series_label = W.QLabel("Choose a series on the Graph tab.")
@@ -573,7 +628,7 @@ class App(W.QMainWindow):
         self.analysis_canvas.hide()
         self.tabs = W.QTabWidget()
         for widget, name in [(data, "Data"), (graph, "Graph"), (analysis, "Analysis"),
-                             (results, "Results"), (helpbox, "Help")]:
+                             (results, "Results"), (collaboration, "Collaboration"), (helpbox, "Help")]:
             self.tabs.addTab(widget, name)
         split = W.QSplitter(); split.addWidget(self.table); split.addWidget(self.tabs)
         split.setSizes([560, 740]); self.setCentralWidget(split)
@@ -585,12 +640,23 @@ class App(W.QMainWindow):
         self.autosave_timer.setInterval(2000)
         self.autosave_timer.setSingleShot(True)
         self.autosave_timer.timeout.connect(self.autosave)
+        self.collab_send_timer = QtCore.QTimer(self)
+        self.collab_send_timer.setInterval(400)
+        self.collab_send_timer.setSingleShot(True)
+        self.collab_send_timer.timeout.connect(self.flush_collaboration_state)
+        self.collab_presence_timer = QtCore.QTimer(self)
+        self.collab_presence_timer.setInterval(5000)
+        self.collab_presence_timer.timeout.connect(self.send_collaboration_presence)
+        self.collab_presence_timer.start()
+        self.table.selectionModel().currentChanged.connect(self.send_collaboration_presence)
+        self.tabs.currentChanged.connect(self.send_collaboration_presence)
+        self.which.currentIndexChanged.connect(self.send_collaboration_presence)
         self.populate_operation_columns()
         for widget in (self.title, self.xlab, self.ylab, self.extrapolate,
                        self.theory, self.quantities):
             signal = widget.textChanged if hasattr(widget, "textChanged") else None
             if signal is not None:
-                signal.connect(lambda *_: self.autosave_timer.start())
+                signal.connect(self.text_fields_changed)
         self.restore_autosave()
 
     def menus(self):
@@ -602,7 +668,11 @@ class App(W.QMainWindow):
                 "Data": [("Calculated column…", self.add_calc, ""), ("Set error column…", self.set_error, ""),
                          ("Rename column…", self.rename, ""), ("Delete column", self.delete_column, ""),
                          ("Add row", lambda: self.change(self.add_row), ""),
-                         ("Delete selected rows", self.delete_rows, "")]}
+                         ("Delete selected rows", self.delete_rows, "")],
+                "Collaboration": [("Host shared session…", self.start_collaboration, ""),
+                                 ("Join shared session…", self.join_collaboration, ""),
+                                 ("Copy invite code", self.copy_collaboration_invite, ""),
+                                 ("End shared session", self.end_collaboration, "")]}
         for title, actions in spec.items():
             menu = self.menuBar().addMenu(title)
             for text, fn, key in actions:
@@ -616,10 +686,469 @@ class App(W.QMainWindow):
         except Exception as e:
             W.QMessageBox.warning(self, "Fitbench", str(e))
 
+    def text_fields_changed(self, *_):
+        self.autosave_timer.start()
+        self.schedule_collaboration_state()
+
+    def start_collaboration(self):
+        if self.collab_client:
+            raise ValueError("End the current collaboration before starting another.")
+        relay_url, ok = W.QInputDialog.getText(
+            self, "Host a shared session", "Relay URL (wss://; local testing may use ws://localhost)",
+            text=os.environ.get("FITBENCH_RELAY_URL", ""),
+        )
+        if not ok:
+            return
+        name, ok = W.QInputDialog.getText(self, "Host a shared session", "Your display name:")
+        if not ok:
+            return
+        invite, invite_code = create_invite(relay_url)
+        self._start_collaboration(invite, name, True, invite_code)
+        self._show_collaboration_invite(invite_code)
+
+    def join_collaboration(self):
+        if self.collab_client:
+            raise ValueError("End the current collaboration before joining another.")
+        invite_code, ok = W.QInputDialog.getText(
+            self, "Join a shared session", "Paste the private invite code:"
+        )
+        if not ok:
+            return
+        invite = parse_invite(invite_code)
+        name, ok = W.QInputDialog.getText(self, "Join a shared session", "Your display name:")
+        if not ok:
+            return
+        self._start_collaboration(invite, name, False, invite_code.strip())
+
+    def _start_collaboration(self, invite, name, is_host, invite_code):
+        name = " ".join(name.strip().split())[:32]
+        if not name:
+            raise ValueError("Enter a display name.")
+        self.collab_is_host = is_host
+        self.collab_name = name
+        self.collab_invite_code = invite_code
+        self.collab_revision = 0 if is_host else -1
+        self.collab_ready = is_host
+        self.collab_pending = None
+        self.collab_dirty = False
+        self.remote_peers.clear()
+        self.collab_client = RelayClient(invite, self.collab_id, name)
+        self.collab_client.message_received.connect(self.handle_collaboration_message)
+        self.collab_client.status_changed.connect(self.collab_status.setText)
+        self.collab_client.error_occurred.connect(
+            lambda message: self.statusBar().showMessage(message, 7000)
+        )
+        self.collab_status.setText("Connecting securely…")
+        self._refresh_collaboration_peers()
+        self.collab_client.start()
+
+    def _show_collaboration_invite(self, invite_code):
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("Invite a collaborator")
+        layout = W.QVBoxLayout(dialog)
+        layout.addWidget(W.QLabel(
+            "This code contains the session key. Anyone who receives it can access the shared file. Share it privately."
+        ))
+        code = W.QLineEdit(invite_code)
+        code.setReadOnly(True)
+        code.selectAll()
+        layout.addWidget(code)
+        buttons = W.QHBoxLayout()
+        copy = W.QPushButton("Copy invite")
+        copy.clicked.connect(lambda: W.QApplication.clipboard().setText(invite_code))
+        done = W.QPushButton("Done")
+        done.clicked.connect(dialog.accept)
+        buttons.addWidget(copy)
+        buttons.addStretch(1)
+        buttons.addWidget(done)
+        layout.addLayout(buttons)
+        dialog.resize(640, 150)
+        dialog.exec()
+
+    def copy_collaboration_invite(self):
+        if not self.collab_invite_code:
+            raise ValueError("Host a shared session first to create an invite code.")
+        W.QApplication.clipboard().setText(self.collab_invite_code)
+        self.statusBar().showMessage("Invite code copied. Share it privately.", 5000)
+
+    def schedule_collaboration_state(self):
+        if self.collab_client and not self._applying_shared_state:
+            self.collab_dirty = True
+            self.collab_send_timer.start()
+
+    def flush_collaboration_state(self):
+        if (
+            not self.collab_client or not self.collab_dirty
+            or self._applying_shared_state or not self.collab_ready
+        ):
+            return
+        if self.collab_pending is not None:
+            return
+        data = self.session_data()
+        encoded = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        if self.collab_is_host:
+            self.collab_revision += 1
+            if not self._send_collaboration_event({
+                "type": "state", "revision": self.collab_revision,
+                "origin": self.collab_id, "data": data,
+            }):
+                self.collab_revision -= 1
+            self.collab_dirty = False
+        else:
+            sent = self._send_collaboration_event({
+                "type": "proposal", "base_revision": self.collab_revision,
+                "origin": self.collab_id, "data": data,
+            })
+            if sent:
+                self.collab_pending = {"encoded": encoded}
+                self.collab_dirty = False
+            else:
+                self.collab_dirty = False
+
+    def _send_collaboration_event(self, message):
+        if not self.collab_client:
+            return False
+        try:
+            self.collab_client.send(message)
+            return True
+        except ValueError as error:
+            self.collab_status.setText(str(error))
+            return False
+
+    def send_collaboration_presence(self, *_):
+        if not self.collab_client:
+            return
+        index = self.table.currentIndex()
+        selection = [index.row(), index.column()] if index.isValid() else None
+        self._send_collaboration_event({
+            "type": "presence", "id": self.collab_id, "name": self.collab_name,
+            "selection": selection, "tab": self.tabs.tabText(self.tabs.currentIndex()),
+            "series": self.which.currentIndex(),
+        })
+        now = time.monotonic()
+        expired = [
+            peer_id for peer_id, peer in self.remote_peers.items()
+            if now - peer.get("last_seen", now) > 18
+        ]
+        for peer_id in expired:
+            self.remote_peers.pop(peer_id, None)
+        if expired:
+            self._refresh_collaboration_peers()
+            self.model.layoutChanged.emit()
+
+    def _refresh_collaboration_peers(self):
+        if not hasattr(self, "collab_peers_label"):
+            return
+        peers = []
+        for peer in self.remote_peers.values():
+            detail = peer["name"]
+            if peer.get("tab"):
+                detail += f" — {peer['tab']}"
+            series_index = peer.get("series", -1)
+            if isinstance(series_index, int) and 0 <= series_index < len(self.series):
+                series = self.series[series_index]
+                detail += f" · {series['y']} vs {series['x']}"
+            row, col = peer.get("selection") or (-1, -1)
+            if 0 <= row < len(self.df) and 0 <= col < len(self.df.columns):
+                detail += f", row {row + 1} ({self.df.columns[col]})"
+            peers.append(detail)
+        if peers:
+            self.collab_peers_label.setText(
+                f"You ({self.collab_name}) and connected collaborators: {', '.join(peers)}"
+            )
+        elif self.collab_client:
+            self.collab_peers_label.setText(f"You ({self.collab_name}); waiting for collaborators.")
+        else:
+            self.collab_peers_label.setText("No collaborators connected.")
+
+    def _merge_collaboration_comments(self, comments):
+        merged = {}
+        for item in [*self.collab_comments, *(comments if isinstance(comments, list) else [])]:
+            if not isinstance(item, dict):
+                continue
+            comment_id, name = item.get("id"), item.get("name")
+            timestamp, text = item.get("time"), item.get("text")
+            if (
+                isinstance(comment_id, str) and len(comment_id) <= 64
+                and isinstance(name, str) and len(name) <= 32
+                and isinstance(timestamp, str) and len(timestamp) <= 40
+                and isinstance(text, str) and 0 < len(text.strip()) <= 2000
+            ):
+                merged[comment_id] = {
+                    "id": comment_id, "name": name, "time": timestamp, "text": text,
+                }
+        self.collab_comments = sorted(merged.values(), key=lambda item: item.get("time", ""))[-500:]
+        self._render_collaboration_comments()
+        return self.collab_comments
+
+    def _render_collaboration_comments(self):
+        if not hasattr(self, "collab_comment_list"):
+            return
+        self.collab_comment_list.clear()
+        for comment in self.collab_comments:
+            self.collab_comment_list.addItem(
+                f"{comment['time']}  {comment['name']}\n{comment['text']}"
+            )
+        self.collab_comment_list.scrollToBottom()
+
+    def add_collaboration_comment(self):
+        if not self.collab_client:
+            raise ValueError("Join or host a shared session before sending comments.")
+        text = self.collab_comment_input.toPlainText().strip()
+        if not text:
+            raise ValueError("Write a comment first.")
+        if len(text) > 2000:
+            raise ValueError("Comments are limited to 2,000 characters.")
+        comment = {
+            "id": uuid.uuid4().hex,
+            "name": self.collab_name,
+            "time": datetime.now().astimezone().isoformat(timespec="minutes"),
+            "text": text,
+        }
+        self.collab_comment_input.clear()
+        self._add_collaboration_comment(comment)
+        self._send_collaboration_event({"type": "comment", "comment": comment})
+
+    def _add_collaboration_comment(self, comment):
+        if not isinstance(comment, dict):
+            return
+        comment_id = comment.get("id")
+        name, text, timestamp = comment.get("name"), comment.get("text"), comment.get("time")
+        if (
+            not isinstance(comment_id, str) or len(comment_id) > 64
+            or not isinstance(name, str) or len(name) > 32
+            or not isinstance(text, str) or not text.strip() or len(text) > 2000
+            or not isinstance(timestamp, str) or len(timestamp) > 40
+        ):
+            self.statusBar().showMessage("Ignored an invalid shared comment.", 5000)
+            return
+        if any(existing["id"] == comment_id for existing in self.collab_comments):
+            return
+        self.collab_comments.append({
+            "id": comment_id, "name": name, "time": timestamp, "text": text,
+        })
+        self.collab_comments = self.collab_comments[-500:]
+        self._render_collaboration_comments()
+        self.autosave_timer.start()
+
+    def _apply_shared_session(self, data):
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("df"), str)
+            or len(data["df"]) > MAX_MESSAGE_BYTES
+            or not isinstance(data.get("err"), dict)
+            or not isinstance(data.get("calc"), dict)
+            or not isinstance(data.get("series"), list)
+            or len(data["series"]) > 50
+            or len(data["err"]) > 256
+            or len(data["calc"]) > 256
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in data["err"].items())
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in data["calc"].items())
+            or not all(
+                isinstance(item, dict)
+                and all(isinstance(item.get(key, ""), str) for key in ("x", "y", "xe", "ye", "model", "guess"))
+                and all(len(item.get(key, "")) <= 2000 for key in ("x", "y", "xe", "ye", "model", "guess"))
+                for item in data["series"]
+            )
+            or not isinstance(data.get("text", ["", "", ""]), list)
+            or len(data.get("text", ["", "", ""])) > 3
+            or not all(isinstance(value, str) and len(value) <= 2000 for value in data.get("text", []))
+            or any(
+                not isinstance(data.get(key, ""), str) or len(data.get(key, "")) > 10000
+                for key in ("theory", "quantities", "extrapolate")
+            )
+        ):
+            raise ValueError("The collaborator sent an invalid shared dataset.")
+        data = dict(data, comments=self._merge_collaboration_comments(data.get("comments", [])))
+        self._applying_shared_state = True
+        try:
+            self.apply_session_data(data, announce=False)
+        except Exception as error:
+            raise ValueError(f"Could not apply the collaborator's dataset: {error}") from error
+        finally:
+            self._applying_shared_state = False
+
+    def _show_shared_state_conflict(self, revision, data):
+        box = W.QMessageBox(self)
+        box.setWindowTitle("Shared file changed")
+        box.setIcon(W.QMessageBox.Icon.Warning)
+        box.setText("Your local edits conflict with a newer shared version.")
+        box.setInformativeText(
+            "Keep my changes publishes your current file over the latest shared version. "
+            "Use shared version replaces your local file with the latest version."
+        )
+        keep = box.addButton("Keep my changes", W.QMessageBox.ButtonRole.AcceptRole)
+        use_shared = box.addButton("Use shared version", W.QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(use_shared)
+        box.setEscapeButton(use_shared)
+        box.exec()
+        self.collab_revision = revision
+        self.collab_ready = True
+        self.collab_pending = None
+        if box.clickedButton() is keep:
+            self.collab_dirty = True
+            self.collab_send_timer.start(0)
+        elif box.clickedButton() is use_shared:
+            self.collab_dirty = False
+            try:
+                self._apply_shared_session(data)
+            except ValueError as error:
+                self.statusBar().showMessage(str(error), 7000)
+
+    def handle_collaboration_message(self, message):
+        kind = message.get("type")
+        sender = message.get("origin", message.get("id", ""))
+        if kind == "session_ended":
+            self.collab_status.setText("Session ended by host.")
+            self._stop_collaboration(announce=False)
+            return
+        if kind == "hello":
+            peer_id, name = message.get("id"), message.get("name")
+            if not isinstance(peer_id, str) or peer_id == self.collab_id:
+                return
+            self.remote_peers[peer_id] = {
+                "name": " ".join(str(name).split())[:32], "selection": None,
+                "last_seen": time.monotonic(),
+            }
+            self._refresh_collaboration_peers()
+            if self.collab_is_host:
+                self._send_collaboration_event({
+                    "type": "state", "target": peer_id, "revision": self.collab_revision,
+                    "origin": self.collab_id, "data": self.session_data(),
+                })
+        elif kind == "presence":
+            peer_id, name = message.get("id"), message.get("name")
+            if not isinstance(peer_id, str) or peer_id == self.collab_id:
+                return
+            selection = message.get("selection")
+            if (
+                not isinstance(selection, list) or len(selection) != 2
+                or not all(isinstance(value, int) for value in selection)
+            ):
+                selection = None
+            self.remote_peers[peer_id] = {
+                "name": " ".join(str(name).split())[:32], "selection": selection,
+                "tab": str(message.get("tab", ""))[:32], "last_seen": time.monotonic(),
+            }
+            self._refresh_collaboration_peers()
+            self.model.layoutChanged.emit()
+        elif kind == "peer_left":
+            self.remote_peers.pop(message.get("id"), None)
+            self._refresh_collaboration_peers()
+            self.model.layoutChanged.emit()
+        elif kind == "comment":
+            self._add_collaboration_comment(message.get("comment"))
+        elif kind == "proposal" and self.collab_is_host:
+            peer_id = message.get("origin")
+            revision = message.get("base_revision")
+            data = message.get("data")
+            if not isinstance(peer_id, str) or not isinstance(revision, int) or not isinstance(data, dict):
+                self.statusBar().showMessage("Ignored an invalid shared edit.", 5000)
+                return
+            if revision != self.collab_revision:
+                self._send_collaboration_event({
+                    "type": "state", "target": peer_id, "conflict": True,
+                    "revision": self.collab_revision, "origin": self.collab_id,
+                    "data": self.session_data(),
+                })
+                return
+            try:
+                data = dict(data)
+                data["comments"] = self._merge_collaboration_comments(data.get("comments", [])) or self.collab_comments
+                self._apply_shared_session(data)
+            except Exception as error:
+                self.statusBar().showMessage(f"Rejected shared edit: {error}", 7000)
+                return
+            self.collab_revision += 1
+            self.collab_dirty = False
+            self._send_collaboration_event({
+                "type": "state", "revision": self.collab_revision,
+                "origin": peer_id, "data": self.session_data(),
+            })
+        elif kind == "state":
+            target = message.get("target")
+            if target and target != self.collab_id:
+                return
+            revision, data = message.get("revision"), message.get("data")
+            if not isinstance(revision, int) or not isinstance(data, dict):
+                self.statusBar().showMessage("Ignored an invalid shared update.", 5000)
+                return
+            if message.get("conflict"):
+                self._show_shared_state_conflict(revision, data)
+                return
+            if not self.collab_ready:
+                if self.collab_dirty:
+                    self._show_shared_state_conflict(revision, data)
+                else:
+                    self.collab_revision = revision
+                    self.collab_ready = True
+                    try:
+                        self._apply_shared_session(data)
+                    except ValueError as error:
+                        self.statusBar().showMessage(str(error), 7000)
+                return
+            if sender == self.collab_id and self.collab_pending is not None:
+                current = json.dumps(self.session_data(), sort_keys=True, separators=(",", ":"))
+                self.collab_revision = revision
+                pending = self.collab_pending
+                self.collab_pending = None
+                if current != pending["encoded"]:
+                    self._merge_collaboration_comments(data.get("comments", []))
+                    self.collab_dirty = True
+                    self.collab_send_timer.start(0)
+                else:
+                    self.collab_dirty = False
+                    self._apply_shared_session(data)
+                return
+            if self.collab_pending is not None and revision == self.collab_revision:
+                return
+            if self.collab_dirty or self.collab_pending is not None:
+                self._show_shared_state_conflict(revision, data)
+                return
+            if revision > self.collab_revision:
+                self.collab_revision = revision
+                try:
+                    self._apply_shared_session(data)
+                except ValueError as error:
+                    self.statusBar().showMessage(str(error), 7000)
+
+    def end_collaboration(self, confirm=True):
+        if not self.collab_client:
+            self.collab_status.setText("Not sharing")
+            return
+        if confirm and W.QMessageBox.question(
+            self, "End shared session", "Disconnect everyone from this shared session?",
+            W.QMessageBox.StandardButton.Yes | W.QMessageBox.StandardButton.No,
+        ) != W.QMessageBox.StandardButton.Yes:
+            return
+        self._stop_collaboration(announce=True)
+
+    def _stop_collaboration(self, announce):
+        client, self.collab_client = self.collab_client, None
+        if client:
+            if announce and not self.collab_is_host:
+                try:
+                    client.send({"type": "peer_left", "id": self.collab_id})
+                except ValueError as error:
+                    self.statusBar().showMessage(str(error), 5000)
+            client.stop(end_session=announce and self.collab_is_host)
+            client.wait(5000)
+        self.collab_is_host = False
+        self.collab_ready = False
+        self.collab_pending = None
+        self.collab_dirty = False
+        self.remote_peers.clear()
+        self.collab_invite_code = ""
+        self._refresh_collaboration_peers()
+        if announce:
+            self.collab_status.setText("Session ended.")
+        self.model.layoutChanged.emit()
+
     def closeEvent(self, event):
         self.again = False
         if self.job:
             self.job.wait()
+        self._stop_collaboration(announce=True)
         self.autosave()
         event.accept()
 
@@ -639,14 +1168,17 @@ class App(W.QMainWindow):
             self.restore(before); W.QMessageBox.warning(self, "Not changed", str(e)); return
         self.undo_stack = self.undo_stack[-49:] + [before]; self.redo_stack.clear(); self.refresh()
         self.autosave_timer.start()
+        self.schedule_collaboration_state()
 
     def undo(self):
         if self.undo_stack:
             self.redo_stack.append(self.state()); self.restore(self.undo_stack.pop())
+            self.schedule_collaboration_state()
 
     def redo(self):
         if self.redo_stack:
             self.undo_stack.append(self.state()); self.restore(self.redo_stack.pop())
+            self.schedule_collaboration_state()
 
     def numbers(self, col):
         return pd.to_numeric(self.df[col], errors="coerce").to_numpy(float)
@@ -1213,9 +1745,11 @@ class App(W.QMainWindow):
         return dict(df=self.df.to_json(orient="split"), err=self.err, calc=self.calc, series=self.series,
                     text=[w.text() for w in (self.title, self.xlab, self.ylab)],
                     theory=self.theory.toPlainText(), quantities=self.quantities.toPlainText(),
-                    extrapolate=self.extrapolate.text())
+                    extrapolate=self.extrapolate.text(), comments=[dict(c) for c in self.collab_comments])
 
-    def apply_session_data(self, d):
+    def apply_session_data(self, d, announce=True):
+        self.collab_comments = []
+        self._merge_collaboration_comments(d.get("comments", []))
         for w, t in zip((self.title, self.xlab, self.ylab), d.get("text", ["", "", ""])):
             w.setText(t)
         self.theory.setPlainText(d.get("theory", ""))
@@ -1224,6 +1758,8 @@ class App(W.QMainWindow):
         df = pd.read_json(io.StringIO(d["df"]), orient="split")
         self.restore((df, d["err"], d["calc"], d["series"]))
         self.example = False
+        if announce:
+            self.schedule_collaboration_state()
 
     def autosave(self):
         try:

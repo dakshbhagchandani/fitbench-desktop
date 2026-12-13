@@ -31,7 +31,7 @@ jobs:
       - name: Run desktop tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m unittest -v test_fitbench.py
+        run: python -m unittest -v test_fitbench.py test_collaboration.py
       - name: Build Windows app
         if: runner.os == 'Windows'
         run: pyinstaller --noconfirm --clean --windowed --name Fitbench fitbench.py

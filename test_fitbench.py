@@ -237,6 +237,61 @@ class GuiTests(unittest.TestCase):
         window.close()
         self.qt_app.processEvents()
 
+    def test_collaboration_tab_and_comments_round_trip_with_sessions(self):
+        window = fitbench.App()
+        names = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+        self.assertIn("Collaboration", names)
+        comment = {
+            "id": "comment-1", "name": "Partner", "time": "2026-12-13T10:00",
+            "text": "Check the outlier in row 3.",
+        }
+        window._add_collaboration_comment(comment)
+
+        saved = window.session_data()
+        self.assertEqual(saved["comments"], [comment])
+        self.assertIn("Partner", window.collab_comment_list.item(0).text())
+        window.collab_comments.clear()
+        window.apply_session_data(saved, announce=False)
+        self.assertEqual(window.collab_comments, [comment])
+        window.close()
+        self.qt_app.processEvents()
+
+    def test_host_accepts_current_revision_and_rejects_stale_shared_edits(self):
+        class FakeRelay:
+            def __init__(self):
+                self.messages = []
+
+            def send(self, message):
+                self.messages.append(message)
+
+        window = fitbench.App()
+        relay = FakeRelay()
+        window.collab_client = relay
+        window.collab_is_host = True
+        window.collab_id = "host-id"
+        changed = window.session_data()
+        frame = pd.read_json(io.StringIO(changed["df"]), orient="split")
+        frame.loc[0, "L"] = 9.0
+        changed["df"] = frame.to_json(orient="split")
+
+        window.handle_collaboration_message({
+            "type": "proposal", "origin": "guest-id", "base_revision": 0, "data": changed,
+        })
+
+        self.assertEqual(window.df.loc[0, "L"], 9.0)
+        self.assertEqual(window.collab_revision, 1)
+        self.assertEqual(relay.messages[-1]["type"], "state")
+        self.assertEqual(relay.messages[-1]["origin"], "guest-id")
+
+        window.handle_collaboration_message({
+            "type": "proposal", "origin": "guest-id", "base_revision": 0, "data": changed,
+        })
+        self.assertTrue(relay.messages[-1]["conflict"])
+        self.assertEqual(relay.messages[-1]["target"], "guest-id")
+        window.collab_client = None
+        window.close()
+        self.qt_app.processEvents()
+
     def test_analysis_can_be_run_and_exported_in_report(self):
         window = fitbench.App()
         window.analysis_action.setCurrentText("Statistics")
